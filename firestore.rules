@@ -1,0 +1,659 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — The Ultimate Yoga Studio Donation Platform
+// ===============================================================
+//
+// Authority Model (Firebase Auth Custom Claims):
+//   - request.auth.token.role: 'super_admin' | 'admin' (also tolerates 'SUPER_ADMIN' | 'ADMIN')
+//   - request.auth.token.adminActive: boolean (must be true)
+//   - Never derived from client-writable Firestore documents.
+//
+// Collection: doners/{donorId}
+//   Strictly private (contains PII: fullName, email, phone).
+//   Readable by active admins or the owning donor (request.auth.uid == donorId).
+//   Creatable by active admins OR self-created by the owning donor (role == 'donor',
+//   accountStatus == 'active') with strict validation; updatable by active admins only;
+//   deletable by super_admin only.
+//   Fields:
+//     - fullName: string (required, 1..200 chars)
+//     - email: string (required, 3..320 chars, valid email format)
+//     - phone: string (required, 0..50 chars)
+//     - role: string (required, must be 'donor', immutable on update)
+//     - accountStatus: string (required, 'active' | 'suspended')
+//     - createdAt: timestamp | null (optional, immutable on update)
+//     - updatedAt: timestamp | null (optional)
+//
+// Collection: projects/{projectId}
+//   Publicly readable ONLY when published == true && status in ['active', 'published'].
+//   Readable by active admins in all statuses.
+//   Creatable & updatable by active admins; deletable by super_admin only.
+//   Supports both minimal and full project documents.
+//   Fields:
+//     - name: string (required, 1..200 chars)
+//     - slug: string (required, 1..120 chars, lowercase alphanumeric + hyphens)
+//     - shortDescription: string (required, 1..500 chars)
+//     - status: string (required, 'draft' | 'active' | 'published' | 'paused' | 'completed' | 'archived')
+//     - published: bool (required)
+//     - fullDescription: string | null (optional, 0..10000 chars)
+//     - objectives: list | null (optional, max 50 items)
+//     - imageUrl: string | null (optional, '' or http(s) URL, max 2048 chars)
+//     - imagePath: string | null (optional, '' or projects/<id>/images/<file>, max 500 chars, no '..')
+//     - category: string | null (optional, 0..100 chars)
+//     - contributionAmount: number | null (optional, > 0 and <= 10,000,000,000)
+//     - currency: string | null (optional, 1..10 chars)
+//     - contributionFrequency: string | null (optional, 'monthly' | 'one_time')
+//     - paymentInstructions: string | null (optional, 0..5000 chars)
+//     - bankName: string | null (optional, 0..200 chars)
+//     - accountName: string | null (optional, 0..200 chars)
+//     - accountNumber: string | null (optional, 0..100 chars)
+//     - paymentReferenceInstructions: string | null (optional, 0..1000 chars)
+//     - startDate: string | null (optional, '' or YYYY-MM-DD)
+//     - endDate: string | null (optional, '' or YYYY-MM-DD)
+//     - publishedAt: timestamp | null (optional)
+//     - createdAt: timestamp | null (optional, immutable on update)
+//     - updatedAt: timestamp | null (optional)
+//     - createdBy: string | null (optional, must match actor uid on create, immutable on update)
+//     - updatedBy: string | null (optional, must match actor uid when present)
+//
+// Collection: projectMemberships/{membershipId}
+//   Strictly private.
+//   Readable by active admins or the owning donor (resource.data.donorId == request.auth.uid).
+//   Creatable & updatable by active admins; deletable by super_admin only.
+//   Fields:
+//     - donorId: string (required, 1..128 chars, immutable on update)
+//     - projectId: string (required, 1..128 chars, immutable on update)
+//     - status: string (required, 'active' | 'paused' | 'cancelled')
+//     - joinedAt: timestamp | null (optional, immutable on update)
+//     - lastPaymentMonth: string | null (optional, '' or YYYY-MM)
+//     - lastPaymentStatus: string | null (optional, 'pending' | 'verified' | 'rejected')
+//     - statusHistory: list | null (optional, max 100 items)
+//     - updatedAt: timestamp | null (optional)
+//
+// Collection: activeMembershipLocks/{lockId}
+//   Internal server-only lock documents. All client reads and writes denied.
+//
+// Collection: donationPayments/{paymentId}
+//   Strictly private.
+//   Readable by active admins or the owning donor (resource.data.donorId == request.auth.uid).
+//   Creatable by active admins ONLY as pending unverified payments (status == 'pending',
+//   amount > 0, verifiedBy == null, verifiedAt == null).
+//   All client updates and deletes denied (verification/rejection via Cloud Functions only).
+//   Fields:
+//     - paymentId: string (required, 1..128 chars)
+//     - donorId: string (required, 1..128 chars)
+//     - projectId: string (required, 1..128 chars)
+//     - membershipId: string | null (optional, 1..128 chars)
+//     - paymentMonth: string (required, YYYY-MM)
+//     - amount: number (required, > 0 and <= 10,000,000,000)
+//     - currency: string (required, 1..10 chars)
+//     - paymentMethod: string (required, 1..100 chars)
+//     - transactionReference: string (required, 1..200 chars)
+//     - paymentDate: timestamp | string | null (optional, timestamp or '' or YYYY-MM-DD)
+//     - submittedAt: timestamp | null (optional)
+//     - status: string (required, must be 'pending' on client create)
+//     - verifiedAt: null (must be null/absent on client create)
+//     - verifiedBy: null (must be null/absent on client create)
+//     - rejectionReason: null (must be null/absent on client create)
+//     - proofStoragePath: string | null (optional, 0..500 chars, no '..')
+//     - verificationHistory: list | null (optional, max 20 items)
+//     - updatedAt: timestamp | null (optional)
+//
+// Collection: paymentProofs/{proofId}
+//   Strictly private.
+//   Readable by active admins or the owning donor (resource.data.donorId == request.auth.uid).
+//   Creatable by active admins with status == 'pending'.
+//   All client updates and deletes denied (status updates via Cloud Functions only).
+//   Fields:
+//     - proofId: string (required, 1..128 chars)
+//     - paymentId: string (required, 1..128 chars)
+//     - donorId: string (required, 1..128 chars)
+//     - storagePath: string (required, 1..500 chars, no '..')
+//     - uploadedAt: timestamp | null (optional)
+//     - status: string (required, must be 'pending' on client create)
+//
+// Collections: adminProfiles/{adminUid}, admin/{adminUid}
+//   Readable by active admins or the owning admin (request.auth.uid == adminUid).
+//   All client writes denied (managed exclusively via Cloud Functions / Admin SDK).
+//
+// Collection: auditLogs/{logId}
+//   Readable by active admins only.
+//   Append-only: creatable by active admins ONLY when actorUid == request.auth.uid;
+//   all client updates and deletes denied.
+//   Fields:
+//     - logId: string (required, 1..128 chars)
+//     - actorUid: string (required, must match request.auth.uid)
+//     - action: string (required, 1..120 chars)
+//     - targetType: string (required, 1..80 chars)
+//     - targetId: string (required, 1..128 chars)
+//     - timestamp: timestamp (required)
+//     - details: map | null (optional, max 30 keys)
+//
+// Collection: settings/{docId}
+//   'public': publicly readable non-sensitive configuration.
+//   'platform': readable by active admins only.
+//   All client writes denied (updated via Cloud Functions by super_admin only).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+        || (isAuthenticated() && request.resource.data.uid == request.auth.uid);
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+        || ('uid' in resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    function isActiveAdmin() {
+      return isAuthenticated()
+        && request.auth.token.get('adminActive', false) == true
+        && request.auth.token.get('role', '') in ['super_admin', 'admin', 'SUPER_ADMIN', 'ADMIN'];
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated()
+        && request.auth.token.get('adminActive', false) == true
+        && request.auth.token.get('role', '') in ['super_admin', 'SUPER_ADMIN'];
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is timestamp;
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 3
+        && email.size() <= 320
+        && email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidUrlOrEmpty(val) {
+      return val is string
+        && (
+          val == ''
+          || (
+            val.size() <= 2048
+            && (val.matches('^https://.*') || val.matches('^http://.*'))
+          )
+        );
+    }
+
+    function isValidProjectImagePath(val) {
+      return val is string
+        && val.size() <= 500
+        && !val.matches('.*\\.\\..*')
+        && (
+          val == ''
+          || val.matches('^projects/[a-zA-Z0-9_-]+/images/.+')
+        );
+    }
+
+    function isValidStoragePath(val) {
+      return val is string
+        && val.size() >= 1
+        && val.size() <= 500
+        && !val.matches('^/.*')
+        && !val.matches('.*\\.\\..*');
+    }
+
+    function isValidDateOnlyOrEmpty(val) {
+      return val is string
+        && (
+          val == ''
+          || val.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        );
+    }
+
+    function isValidMonthString(val) {
+      return val is string
+        && val.matches('^\\d{4}-(0[1-9]|1[0-2])$');
+    }
+
+    function isActorUidOrUnset(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || (isAuthenticated() && data[field] == request.auth.uid);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidDonor(data) {
+      let allowedFields = [
+        'fullName',
+        'email',
+        'phone',
+        'role',
+        'accountStatus',
+        'createdAt',
+        'updatedAt'
+      ];
+
+      let requiredFields = [
+        'fullName',
+        'email',
+        'phone',
+        'role',
+        'accountStatus'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.fullName, 1, 200)
+        && isValidEmail(data.email)
+        && isValidString(data.phone, 0, 50)
+        && data.role == 'donor'
+        && data.accountStatus in ['active', 'suspended']
+        && isValidOptionalTimestamp(data, 'createdAt')
+        && isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidProject(data) {
+      let allowedFields = [
+        'name',
+        'slug',
+        'shortDescription',
+        'fullDescription',
+        'objectives',
+        'imageUrl',
+        'imagePath',
+        'category',
+        'contributionAmount',
+        'currency',
+        'contributionFrequency',
+        'paymentInstructions',
+        'bankName',
+        'accountName',
+        'accountNumber',
+        'paymentReferenceInstructions',
+        'status',
+        'published',
+        'startDate',
+        'endDate',
+        'publishedAt',
+        'createdAt',
+        'updatedAt',
+        'createdBy',
+        'updatedBy'
+      ];
+
+      let requiredFields = [
+        'name',
+        'slug',
+        'shortDescription',
+        'status',
+        'published'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.name, 1, 200)
+        && isValidString(data.slug, 1, 120)
+        && data.slug.matches('^[a-z0-9-]+$')
+        && isValidString(data.shortDescription, 1, 500)
+        && data.status in ['draft', 'active', 'published', 'paused', 'completed', 'archived']
+        && data.published is bool
+        && isValidOptionalString(data, 'fullDescription', 0, 10000)
+        && (!('objectives' in data) || data.objectives == null || (data.objectives is list && data.objectives.size() <= 50))
+        && (!('imageUrl' in data) || data.imageUrl == null || isValidUrlOrEmpty(data.imageUrl))
+        && (!('imagePath' in data) || data.imagePath == null || isValidProjectImagePath(data.imagePath))
+        && isValidOptionalString(data, 'category', 0, 100)
+        && (!('contributionAmount' in data) || data.contributionAmount == null || (data.contributionAmount is number && data.contributionAmount > 0 && data.contributionAmount <= 10000000000))
+        && isValidOptionalString(data, 'currency', 1, 10)
+        && (!('contributionFrequency' in data) || data.contributionFrequency == null || data.contributionFrequency in ['monthly', 'one_time'])
+        && isValidOptionalString(data, 'paymentInstructions', 0, 5000)
+        && isValidOptionalString(data, 'bankName', 0, 200)
+        && isValidOptionalString(data, 'accountName', 0, 200)
+        && isValidOptionalString(data, 'accountNumber', 0, 100)
+        && isValidOptionalString(data, 'paymentReferenceInstructions', 0, 1000)
+        && (!('startDate' in data) || data.startDate == null || isValidDateOnlyOrEmpty(data.startDate))
+        && (!('endDate' in data) || data.endDate == null || isValidDateOnlyOrEmpty(data.endDate))
+        && isValidOptionalTimestamp(data, 'publishedAt')
+        && isValidOptionalTimestamp(data, 'createdAt')
+        && isValidOptionalTimestamp(data, 'updatedAt')
+        && isValidOptionalString(data, 'createdBy', 1, 128)
+        && isValidOptionalString(data, 'updatedBy', 1, 128);
+    }
+
+    function isValidMembership(data) {
+      let allowedFields = [
+        'donorId',
+        'projectId',
+        'status',
+        'joinedAt',
+        'lastPaymentMonth',
+        'lastPaymentStatus',
+        'statusHistory',
+        'updatedAt'
+      ];
+
+      let requiredFields = [
+        'donorId',
+        'projectId',
+        'status'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.donorId, 1, 128)
+        && isValidString(data.projectId, 1, 128)
+        && data.status in ['active', 'paused', 'cancelled']
+        && isValidOptionalTimestamp(data, 'joinedAt')
+        && (!('lastPaymentMonth' in data) || data.lastPaymentMonth == null || data.lastPaymentMonth == '' || isValidMonthString(data.lastPaymentMonth))
+        && (!('lastPaymentStatus' in data) || data.lastPaymentStatus == null || data.lastPaymentStatus in ['pending', 'verified', 'rejected'])
+        && (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100))
+        && isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidDonationPaymentCreate(data) {
+      let allowedFields = [
+        'paymentId',
+        'donorId',
+        'projectId',
+        'membershipId',
+        'paymentMonth',
+        'amount',
+        'currency',
+        'paymentMethod',
+        'transactionReference',
+        'paymentDate',
+        'submittedAt',
+        'status',
+        'verifiedAt',
+        'verifiedBy',
+        'rejectionReason',
+        'proofStoragePath',
+        'verificationHistory',
+        'updatedAt'
+      ];
+
+      let requiredFields = [
+        'paymentId',
+        'donorId',
+        'projectId',
+        'paymentMonth',
+        'amount',
+        'currency',
+        'paymentMethod',
+        'transactionReference',
+        'status'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.paymentId, 1, 128)
+        && isValidString(data.donorId, 1, 128)
+        && isValidString(data.projectId, 1, 128)
+        && isValidOptionalString(data, 'membershipId', 1, 128)
+        && isValidMonthString(data.paymentMonth)
+        && data.amount is number
+        && data.amount > 0
+        && data.amount <= 10000000000
+        && isValidString(data.currency, 1, 10)
+        && isValidString(data.paymentMethod, 1, 100)
+        && isValidString(data.transactionReference, 1, 200)
+        && (!('paymentDate' in data) || data.paymentDate == null || data.paymentDate is timestamp || isValidDateOnlyOrEmpty(data.paymentDate))
+        && isValidOptionalTimestamp(data, 'submittedAt')
+        && data.status == 'pending'
+        && (!('verifiedAt' in data) || data.verifiedAt == null)
+        && (!('verifiedBy' in data) || data.verifiedBy == null)
+        && (!('rejectionReason' in data) || data.rejectionReason == null)
+        && (!('proofStoragePath' in data) || data.proofStoragePath == null || data.proofStoragePath == '' || isValidStoragePath(data.proofStoragePath))
+        && (!('verificationHistory' in data) || data.verificationHistory == null || (data.verificationHistory is list && data.verificationHistory.size() <= 20))
+        && isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidPaymentProofCreate(data) {
+      let allowedFields = [
+        'proofId',
+        'paymentId',
+        'donorId',
+        'storagePath',
+        'uploadedAt',
+        'status'
+      ];
+
+      let requiredFields = [
+        'proofId',
+        'paymentId',
+        'donorId',
+        'storagePath',
+        'status'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.proofId, 1, 128)
+        && isValidString(data.paymentId, 1, 128)
+        && isValidString(data.donorId, 1, 128)
+        && isValidStoragePath(data.storagePath)
+        && isValidOptionalTimestamp(data, 'uploadedAt')
+        && data.status == 'pending';
+    }
+
+    function isValidAuditLogCreate(data) {
+      let allowedFields = [
+        'logId',
+        'actorUid',
+        'action',
+        'targetType',
+        'targetId',
+        'timestamp',
+        'details'
+      ];
+
+      let requiredFields = [
+        'logId',
+        'actorUid',
+        'action',
+        'targetType',
+        'targetId',
+        'timestamp'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields)
+        && hasRequiredFields(requiredFields)
+        && isValidString(data.logId, 1, 128)
+        && isAuthenticated()
+        && data.actorUid == request.auth.uid
+        && isValidString(data.action, 1, 120)
+        && isValidString(data.targetType, 1, 80)
+        && isValidString(data.targetId, 1, 128)
+        && data.timestamp is timestamp
+        && (!('details' in data) || data.details == null || (data.details is map && data.details.size() <= 30));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Donors (private PII; exact collection name: doners)
+    match /doners/{donorId} {
+      allow read: if isOwner(donorId) || isActiveAdmin();
+
+      allow create: if isValidDonor(request.resource.data)
+        && (
+          (
+            isOwner(donorId)
+            && request.resource.data.role == 'donor'
+            && request.resource.data.accountStatus == 'active'
+          )
+          || isActiveAdmin()
+        );
+
+      allow update: if isActiveAdmin()
+        && isValidDonor(request.resource.data)
+        && areImmutableFieldsUnchanged(['createdAt', 'role']);
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Donation projects
+    match /projects/{projectId} {
+      allow get: if isActiveAdmin()
+        || (
+          resource != null
+          && resource.data.get('published', false) == true
+          && resource.data.get('status', '') in ['active', 'published']
+        );
+
+      allow list: if isActiveAdmin()
+        || (
+          resource.data.published == true
+          && resource.data.status in ['active', 'published']
+        );
+
+      allow create: if isActiveAdmin()
+        && isValidProject(request.resource.data)
+        && isActorUidOrUnset(request.resource.data, 'createdBy')
+        && isActorUidOrUnset(request.resource.data, 'updatedBy');
+
+      allow update: if isActiveAdmin()
+        && isValidProject(request.resource.data)
+        && areImmutableFieldsUnchanged(['createdAt', 'createdBy'])
+        && isActorUidOrUnset(request.resource.data, 'updatedBy');
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Project memberships (private)
+    match /projectMemberships/{membershipId} {
+      allow get: if isActiveAdmin()
+        || (
+          isAuthenticated()
+          && resource != null
+          && resource.data.get('donorId', '') == request.auth.uid
+        );
+
+      allow list: if isActiveAdmin()
+        || (isAuthenticated() && resource.data.donorId == request.auth.uid);
+
+      allow create: if isActiveAdmin()
+        && isValidMembership(request.resource.data);
+
+      allow update: if isActiveAdmin()
+        && isValidMembership(request.resource.data)
+        && areImmutableFieldsUnchanged(['donorId', 'projectId', 'joinedAt']);
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Internal server-only lock collection for duplicate active membership prevention
+    match /activeMembershipLocks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // Donation payments (private; verification & rejection via Cloud Functions only)
+    match /donationPayments/{paymentId} {
+      allow get: if isActiveAdmin()
+        || (
+          isAuthenticated()
+          && resource != null
+          && resource.data.get('donorId', '') == request.auth.uid
+        );
+
+      allow list: if isActiveAdmin()
+        || (isAuthenticated() && resource.data.donorId == request.auth.uid);
+
+      allow create: if isActiveAdmin()
+        && isValidDonationPaymentCreate(request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // Payment proofs (private; status updates via Cloud Functions only)
+    match /paymentProofs/{proofId} {
+      allow get: if isActiveAdmin()
+        || (
+          isAuthenticated()
+          && resource != null
+          && resource.data.get('donorId', '') == request.auth.uid
+        );
+
+      allow list: if isActiveAdmin()
+        || (isAuthenticated() && resource.data.donorId == request.auth.uid);
+
+      allow create: if isActiveAdmin()
+        && isValidPaymentProofCreate(request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // Admin profiles (managed exclusively via Cloud Functions / Admin SDK)
+    match /adminProfiles/{adminUid} {
+      allow read: if isOwner(adminUid) || isActiveAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /admin/{adminUid} {
+      allow read: if isOwner(adminUid) || isActiveAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Immutable append-only audit logs
+    match /auditLogs/{logId} {
+      allow read: if isActiveAdmin();
+
+      allow create: if isActiveAdmin()
+        && isValidAuditLogCreate(request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // Platform settings (updated via Cloud Functions by super_admin only)
+    match /settings/{docId} {
+      allow read: if docId == 'public'
+        || (docId == 'platform' && isActiveAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // Default deny-all fallback for any unmatched path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

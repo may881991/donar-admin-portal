@@ -1,0 +1,42 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isActiveAdmin() {
+      return isSignedIn()
+        && request.auth.token.get('adminActive', false) == true
+        && request.auth.token.get('role', '') in ['super_admin', 'admin', 'SUPER_ADMIN', 'ADMIN'];
+    }
+
+    // Project cover images: publicly readable for published projects, admin-only upload/delete
+    match /projects/{projectId}/images/{fileName} {
+      allow read: if true;
+      allow write: if isActiveAdmin()
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isActiveAdmin();
+    }
+
+    // Payment proofs: STRICTLY PRIVATE. Never publicly readable.
+    // Matches `payment-proofs/{donorId}/{paymentId}/{fileName}`
+    match /payment-proofs/{donorId}/{paymentId}/{fileName} {
+      allow read: if isActiveAdmin() || (isSignedIn() && request.auth.uid == donorId);
+      allow create: if (isActiveAdmin() || (isSignedIn() && request.auth.uid == donorId))
+        && request.resource != null
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      // Preserve payment proof history: never allow overwriting or deleting uploaded proof from client
+      allow update, delete: if false;
+    }
+
+    // Default deny all other paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
